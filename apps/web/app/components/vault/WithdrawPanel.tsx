@@ -46,6 +46,21 @@ export function WithdrawPanel({
 	const queryClient = useQueryClient();
 	const [input, setInput] = useState("");
 
+	/**
+	 * Whether anything is going to act on this queue by itself.
+	 *
+	 * A stopped agent prices no exits, and emergency exit means the vault is
+	 * being wound down by its guardian. In both cases the panel's ordinary
+	 * promise — the agent may act from day three and is held to day seven — is
+	 * not true, and telling a depositor to wait for a valuation that is never
+	 * coming is worse than telling them nothing.
+	 *
+	 * A close order is deliberately not included: under one the agent keeps
+	 * ticking, reports NAV and fulfils redemptions. It holds no position; it has
+	 * not stopped working.
+	 */
+	const handOperated = !vault.agentEnabled || vault.emergencyExit;
+
 	const { data: shareBalance } = useReadContract({
 		abi: lemonVaultAbi,
 		address: vault.address,
@@ -108,11 +123,11 @@ export function WithdrawPanel({
 					<div>
 						<p className="font-medium text-[var(--pon-lime)]">Ready to claim</p>
 						<p className="mt-1 text-sm text-[var(--pon-fg-2)]">
-							The agent has closed your share of the position and set aside{" "}
+							Your share of the position has been closed and{" "}
 							<span className="font-medium text-[var(--pon-fg-0)] tabular-nums">
 								{formatUsd(pending?.claimableAssets)}
-							</span>
-							.
+							</span>{" "}
+							set aside for you. Claiming sends it to your wallet.
 						</p>
 					</div>
 					<Button className="w-full" onClick={onClaim} disabled={busy}>
@@ -127,7 +142,13 @@ export function WithdrawPanel({
 				</div>
 			)}
 
-			{queued > 0n && <QueuedNotice pending={pending as PendingWithdrawal} vault={vault} />}
+			{queued > 0n && (
+				<QueuedNotice
+					pending={pending as PendingWithdrawal}
+					vault={vault}
+					handOperated={handOperated}
+				/>
+			)}
 
 			{held > 0n && (
 				<>
@@ -162,8 +183,9 @@ export function WithdrawPanel({
 							</span>{" "}
 							at today's price.{" "}
 							<span className="text-[var(--pon-fg-3)]">
-								The amount you actually receive is set when the agent unwinds, days from now, so it
-								will differ.
+								{handOperated
+									? "The amount you actually receive is set when the exit is priced, not now, so it will differ."
+									: "The amount you actually receive is set when the agent unwinds, days from now, so it will differ."}
 							</span>
 						</p>
 					)}
@@ -196,17 +218,36 @@ export function WithdrawPanel({
 					)}
 
 					<div className="space-y-2 rounded-[var(--pon-r-md,12px)] border border-[var(--pon-line)] px-4 py-3 text-xs leading-relaxed text-[var(--pon-fg-3)]">
-						<p>
-							<span className="font-medium text-[var(--pon-fg-2)]">
-								Withdrawals take 3 to 7 days.
-							</span>{" "}
-							Your money is in a live spot-and-perp position, and the agent has to close part of it
-							to pay you. It may not act for the first three days, and is held to seven.
-						</p>
-						<p>
-							Your shares stay invested for the whole of that window, so you keep earning — and keep
-							the risk — until the position is actually closed.
-						</p>
+						{handOperated ? (
+							<>
+								<p>
+									<span className="font-medium text-[var(--pon-fg-2)]">
+										This vault is being wound down by hand.
+									</span>{" "}
+									Its agent is stopped, so nothing prices exits automatically — an operator does it.
+									Request your withdrawal and it joins the queue; the minimum delay still applies,
+									and there is no automatic deadline after it.
+								</p>
+								<p>
+									Nothing is at risk while you wait. Your shares stay yours until the exit is
+									priced, and the money cannot leave the vault except to you.
+								</p>
+							</>
+						) : (
+							<>
+								<p>
+									<span className="font-medium text-[var(--pon-fg-2)]">
+										Withdrawals take 3 to 7 days.
+									</span>{" "}
+									Your money is in a live spot-and-perp position, and the agent has to close part of
+									it to pay you. It may not act for the first three days, and is held to seven.
+								</p>
+								<p>
+									Your shares stay invested for the whole of that window, so you keep earning — and
+									keep the risk — until the position is actually closed.
+								</p>
+							</>
+						)}
 						{queued > 0n && (
 							<p className="text-[var(--pon-amber)]">
 								Adding to a request already in the queue restarts its three-day clock.
@@ -230,10 +271,22 @@ export function WithdrawPanel({
  * the first, and *should have* acted by the second. Showing only one would make
  * a normal four-day wait look either early or late.
  */
-function QueuedNotice({ pending, vault }: { pending: PendingWithdrawal; vault: Vault }) {
+function QueuedNotice({
+	pending,
+	vault,
+	handOperated,
+}: {
+	pending: PendingWithdrawal;
+	vault: Vault;
+	/** No agent is coming, so the deadline is not something anyone is being held to. */
+	handOperated: boolean;
+}) {
 	const now = Date.now() / 1000;
 	const ripe = pending.eligibleAt <= now;
-	const overdue = pending.fulfillBy < now;
+	// Only meaningful while something is held to the deadline. On a hand-operated
+	// vault the red "the agent is late" framing points at a process that was
+	// deliberately switched off.
+	const overdue = pending.fulfillBy < now && !handOperated;
 
 	return (
 		<div
@@ -254,7 +307,20 @@ function QueuedNotice({ pending, vault }: { pending: PendingWithdrawal; vault: V
 			</div>
 
 			<p className="text-sm text-[var(--pon-fg-2)]">
-				{overdue ? (
+				{handOperated ? (
+					ripe ? (
+						<>
+							Ready to be priced. This vault's agent is stopped, so an operator prices exits by hand
+							rather than on a schedule — your claim button appears here once yours is done.
+						</>
+					) : (
+						<>
+							Queued. It can be priced from {formatRelative(pending.eligibleAt)} — that minimum
+							delay is enforced by the contract and cannot be waived. This vault is being wound down
+							by hand, so an operator prices it after that rather than an agent.
+						</>
+					)
+				) : overdue ? (
 					<>
 						This was due {formatRelative(pending.fulfillBy)} and has not been paid yet. The agent is
 						late; the funds are not at risk, but the delay is not normal.
