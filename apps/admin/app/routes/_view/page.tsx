@@ -394,14 +394,17 @@ export default function AdminPage() {
 												>
 													Rebalance now
 												</Button>
-												{/* Only where there is something to pay. The agent fulfils the
-												    queue on every tick, so this is for a vault whose agent is
-												    stopped — a wind-down — where nothing else will. */}
-												{pendingFor(vault.address).length > 0 && (
-													<Button variant="outline" size="sm" onClick={() => setPayingOut(vault)}>
-														Pay out {pendingFor(vault.address).length}
-													</Button>
-												)}
+												{/* Always offered, never gated on the count. That count comes from
+												    the indexer, and an indexer that is behind or down would hide the
+												    one control an operator needs to pay people out — which is the
+												    same failure that hid the depositor's own claim button. The
+												    dialog reads the contract and takes an address by hand, so it is
+												    useful even when this list is empty. */}
+												<Button variant="outline" size="sm" onClick={() => setPayingOut(vault)}>
+													{pendingFor(vault.address).length > 0
+														? `Pay out ${pendingFor(vault.address).length}`
+														: "Pay out"}
+												</Button>
 												<Button variant="outline" size="sm" onClick={() => setPositionVault(vault)}>
 													Close positions
 												</Button>

@@ -108,6 +108,8 @@ export function RedeemQueueDialog({
 	const { writeContract, data: hash, isPending, error: writeError, reset } = useWriteContract();
 	const { isLoading: isConfirming, isSuccess } = useWaitForTransactionReceipt({ hash });
 	const [acting, setActing] = useState<string | null>(null);
+	/** An address looked up by hand, when the indexer's list does not have it. */
+	const [lookup, setLookup] = useState<`0x${string}` | null>(null);
 
 	// Re-read the contract and the queue once a transaction lands, so a paid row
 	// stops offering to be paid again.
@@ -238,15 +240,41 @@ export function RedeemQueueDialog({
 
 				<h3 className="mt-6 text-sm font-medium text-[var(--pon-fg-0)]">
 					{queue.length === 0
-						? "Nothing queued"
+						? "Nothing queued, according to the indexer"
 						: `${queue.length} request${queue.length === 1 ? "" : "s"} waiting`}
 				</h3>
 
+				{/* The list is the indexer's view, and an indexer that is behind shows an
+				    empty queue for a vault that has requests in it. So an address can be
+				    typed instead: the row it opens reads the contract, which is the only
+				    thing that decides whether a payout goes through. */}
+				<Lookup onPick={setLookup} value={lookup} />
+
+				{lookup && (
+					<ul className="mt-2 space-y-2">
+						<QueueRow
+							key={`lookup-${lookup}`}
+							row={{ controller: lookup, fulfillBy: 0 } as PendingWithdrawal}
+							now={now}
+							vault={vault.address}
+							chainId={chainId}
+							freeAssets={freeAssets}
+							pricePerShare={pricePerShare}
+							blocked={blockedByStaleNav || !isConnected || isGuardian === false}
+							busy={busy}
+							acting={acting}
+							onFulfil={fulfil}
+						/>
+					</ul>
+				)}
+
 				{queue.length === 0 ? (
 					<p className="mt-2 text-sm text-[var(--pon-fg-3)]">
-						No depositor has shares pending redemption. Assets can only leave this vault against
-						shares someone has queued — there is no sweep. To take your own capital out, request a
-						withdrawal on the public app, wait out the delay, then come back here to price it.
+						The indexer reports no shares pending redemption here. If you know a depositor has one,
+						look their address up above — the contract is the authority, not this list. Assets can
+						only leave against shares someone has queued; there is no sweep. To take your own
+						capital out, request a withdrawal on the public app, wait out the delay, then price it
+						here.
 					</p>
 				) : (
 					<ul className="mt-2 space-y-2">
@@ -328,8 +356,11 @@ function QueueRow({
 	// [pendingShares, claimableShares, claimableAssets, requestedAt, eligibleAt, fulfillBy]
 	const pendingShares = onChain?.[0];
 	const eligibleAt = onChain?.[4] === undefined ? row.eligibleAt : Number(onChain[4]);
+	const fulfillBy = onChain?.[5] === undefined ? row.fulfillBy : Number(onChain[5]);
 
-	const notYetEligible = now < eligibleAt;
+	// Zero means no request has ever been made, not a deadline in 1970.
+	const overdue = fulfillBy > 0 && fulfillBy < now;
+	const notYetEligible = pendingShares !== undefined && pendingShares > 0n && now < eligibleAt;
 	const nothingPending = pendingShares === 0n;
 	// What the request is worth, so a shortfall is named before the click rather
 	// than arriving as an `InsufficientFreeAssets` revert. Through the shared
@@ -353,9 +384,7 @@ function QueueRow({
 						{pendingShares === undefined
 							? "Reading the contract…"
 							: `${formatShares(pendingShares)} shares pending${wanted === undefined ? "" : ` · worth ${formatUsd(wanted)}`}`}
-						{row.fulfillBy < now && (
-							<span className="ml-1.5 text-[var(--pon-down)]">· past its deadline</span>
-						)}
+						{overdue && <span className="ml-1.5 text-[var(--pon-down)]">· past its deadline</span>}
 					</p>
 					{notYetEligible && (
 						<p className="mt-1 text-xs text-[var(--pon-amber)]">
@@ -365,7 +394,9 @@ function QueueRow({
 					)}
 					{nothingPending && (
 						<p className="mt-1 text-xs text-[var(--pon-fg-4)]">
-							Already priced. The depositor can claim it; nothing left to do here.
+							{fulfillBy === 0
+								? "This address has never requested a withdrawal from this vault."
+								: "Already priced. The depositor can claim it; nothing left to do here."}
 						</p>
 					)}
 					{short && (
@@ -433,5 +464,87 @@ function Note({ tone, children }: { tone: "warning" | "danger"; children: React.
 		>
 			{children}
 		</p>
+	);
+}
+
+/**
+ * Look a depositor up by address.
+ *
+ * Here because the queue list is the indexer's and the payout is the chain's.
+ * An indexer a few blocks behind — or one that has stopped, which is the state
+ * that hid the depositor's claim button in the first place — shows an empty
+ * queue for a vault that has requests sitting in it. Typing the address reads
+ * `redeemStateOf` directly, so the operator is never locked out of paying
+ * someone by a service that has nothing to do with the contract.
+ */
+function Lookup({
+	value,
+	onPick,
+}: {
+	value: `0x${string}` | null;
+	/** The row below does the contract read; this only validates and hands over an address. */
+	onPick: (address: `0x${string}` | null) => void;
+}) {
+	const { address: connected } = useAccount();
+	const [input, setInput] = useState("");
+
+	const typed = input.trim();
+	const valid = /^0x[a-fA-F0-9]{40}$/.test(typed);
+
+	return (
+		<div className="mt-2 rounded-[var(--pon-r-md,12px)] border border-[var(--pon-line-2)] bg-[var(--pon-surface)] p-4">
+			<label className="block space-y-1">
+				<span className="text-xs text-[var(--pon-fg-3)]">
+					Look up a depositor's request on-chain
+				</span>
+				<div className="flex gap-2">
+					<input
+						value={input}
+						onChange={(e) => setInput(e.target.value)}
+						placeholder="0x…"
+						spellCheck={false}
+						className="min-w-0 flex-1 rounded-[var(--pon-r-sm,8px)] border border-[var(--pon-line-2)] bg-[var(--pon-bg-2)] px-2 py-1.5 font-mono text-xs text-[var(--pon-fg-0)] outline-none"
+					/>
+					<Button
+						size="sm"
+						variant="outline"
+						disabled={!valid}
+						onClick={() => onPick(typed as `0x${string}`)}
+					>
+						Look up
+					</Button>
+				</div>
+			</label>
+
+			<div className="mt-2 flex flex-wrap items-center gap-3">
+				{connected && (
+					<button
+						type="button"
+						onClick={() => {
+							setInput(connected);
+							onPick(connected);
+						}}
+						className="text-xs text-[var(--pon-fg-4)] underline hover:text-[var(--pon-lime)]"
+					>
+						Use my address
+					</button>
+				)}
+				{value && (
+					<button
+						type="button"
+						onClick={() => {
+							setInput("");
+							onPick(null);
+						}}
+						className="text-xs text-[var(--pon-fg-4)] underline hover:text-[var(--pon-lime)]"
+					>
+						Clear
+					</button>
+				)}
+				{typed !== "" && !valid && (
+					<span className="text-xs text-[var(--pon-down)]">That is not an address.</span>
+				)}
+			</div>
+		</div>
 	);
 }
