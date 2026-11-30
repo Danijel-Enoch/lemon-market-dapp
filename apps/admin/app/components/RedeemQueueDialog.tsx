@@ -238,6 +238,8 @@ export function RedeemQueueDialog({
 					</div>
 				)}
 
+				<RedeemDelay vault={vault.address} chainId={chainId} busy={busy} />
+
 				<h3 className="mt-6 text-sm font-medium text-[var(--pon-fg-0)]">
 					{queue.length === 0
 						? "Nothing queued, according to the indexer"
@@ -545,6 +547,189 @@ function Lookup({
 					<span className="text-xs text-[var(--pon-down)]">That is not an address.</span>
 				)}
 			</div>
+		</div>
+	);
+}
+
+/** Seconds in a day. The contract stores the delay in seconds; operators think in days. */
+const DAY = 86_400;
+
+/**
+ * Shortening the wait before a request can be priced.
+ *
+ * Worth a control rather than a block explorer for one reason: `setLimits`
+ * takes the whole twelve-field struct, not a patch. Hand-building it is how a
+ * vault ends up with its management fee, its deployment ceiling and — worst —
+ * its `maxNavStaleness` silently set to zero, which leaves it permanently
+ * stale and unable to price anything at all. So this reads the current struct
+ * and writes it back with exactly one field changed, by name rather than by
+ * position.
+ *
+ * The change reaches requests that are already queued. `fulfillRedeem` derives
+ * eligibility as `requestedAt + minRedeemDelay` when it is called, against the
+ * *current* limits — so lowering the delay makes anything older than the new
+ * value immediately payable, with no re-request and no restarted clock.
+ *
+ * One day is the floor and the contract enforces it. Zero would let whoever
+ * moved the share price convert the result to cash in the same block, which is
+ * the whole reason the queue exists.
+ */
+function RedeemDelay({
+	vault,
+	chainId,
+	busy: parentBusy,
+}: {
+	vault: `0x${string}`;
+	chainId: number;
+	/** Another write from this dialog is in flight; they share one wallet. */
+	busy: boolean;
+}) {
+	const { address: connected, isConnected } = useAccount();
+	const [days, setDays] = useState("1");
+
+	const { data: limits, refetch } = useReadContract({
+		abi: lemonVaultAbi,
+		address: vault,
+		chainId,
+		functionName: "limits",
+	});
+
+	const { data: adminRole } = useReadContract({
+		abi: lemonVaultAbi,
+		address: vault,
+		chainId,
+		functionName: "DEFAULT_ADMIN_ROLE",
+	});
+
+	const { data: isAdmin } = useReadContract({
+		abi: lemonVaultAbi,
+		address: vault,
+		chainId,
+		functionName: "hasRole",
+		args: adminRole && connected ? [adminRole, connected] : undefined,
+		query: { enabled: Boolean(adminRole && connected) },
+	});
+
+	const { writeContract, data: hash, isPending, error, reset } = useWriteContract();
+	const { isLoading: isConfirming, isSuccess } = useWaitForTransactionReceipt({ hash });
+
+	useEffect(() => {
+		if (isSuccess) refetch();
+	}, [isSuccess, refetch]);
+
+	const currentSeconds = limits?.[2];
+	const maxSeconds = limits?.[3];
+	const busy = isPending || isConfirming || parentBusy;
+
+	const wanted = Number(days.trim());
+	const valid = Number.isInteger(wanted) && wanted >= 1 && wanted <= 30;
+	// The contract rejects a minimum above the deadline it is measured against.
+	const aboveMax = valid && maxSeconds !== undefined && wanted * DAY > Number(maxSeconds);
+	const unchanged =
+		valid && currentSeconds !== undefined && wanted * DAY === Number(currentSeconds);
+
+	function apply() {
+		if (!limits || !valid) return;
+		reset();
+		// Rebuilt by name from the current struct, so the eleven fields this is
+		// not changing cannot be reordered or dropped.
+		writeContract({
+			abi: lemonVaultAbi,
+			address: vault,
+			chainId,
+			functionName: "setLimits",
+			args: [
+				{
+					managementFeeBps: limits[0],
+					performanceFeeBps: limits[1],
+					minRedeemDelay: wanted * DAY,
+					maxRedeemDelay: limits[3],
+					maxDeployedBps: limits[4],
+					maxNavDeviationBps: limits[5],
+					maxNavEpochDeviationBps: limits[6],
+					navEpochDuration: limits[7],
+					minNavReportInterval: limits[8],
+					maxNavStaleness: limits[9],
+					agentWithdrawWindowCap: limits[10],
+					agentWithdrawWindow: limits[11],
+				},
+			],
+		});
+	}
+
+	return (
+		<div className="mt-4 rounded-[var(--pon-r-md,12px)] border border-[var(--pon-line-2)] bg-[var(--pon-surface)] p-4">
+			<div className="flex flex-wrap items-baseline justify-between gap-2">
+				<p className="text-sm font-medium text-[var(--pon-fg-0)]">Minimum wait before pricing</p>
+				<p className="text-xs tabular-nums text-[var(--pon-fg-2)]">
+					{currentSeconds === undefined
+						? "—"
+						: `${(Number(currentSeconds) / DAY).toFixed(currentSeconds % DAY === 0 ? 0 : 2)} day${Number(currentSeconds) === DAY ? "" : "s"} today`}
+				</p>
+			</div>
+
+			<p className="mt-1 text-xs leading-relaxed text-[var(--pon-fg-3)]">
+				Applies to requests already queued, not just new ones — the contract works out eligibility
+				when the exit is priced, against whatever this says then. Lowering it can make a waiting
+				request payable immediately. One day is the floor and cannot go lower.
+			</p>
+
+			<div className="mt-3 flex items-end gap-2">
+				<label className="block flex-1 space-y-1">
+					<span className="text-xs text-[var(--pon-fg-3)]">Days</span>
+					<input
+						inputMode="numeric"
+						value={days}
+						onChange={(e) => setDays(e.target.value)}
+						className="w-full rounded-[var(--pon-r-sm,8px)] border border-[var(--pon-line-2)] bg-[var(--pon-bg-2)] px-2 py-1.5 text-xs tabular-nums text-[var(--pon-fg-0)] outline-none"
+					/>
+				</label>
+				<Button
+					size="sm"
+					variant="outline"
+					disabled={busy || !valid || aboveMax || unchanged || !isConnected || isAdmin === false}
+					onClick={apply}
+				>
+					{busy && isPending ? (
+						<>
+							<Loader2 className="mr-1.5 size-3.5 animate-spin" /> Confirming…
+						</>
+					) : unchanged ? (
+						"Already set"
+					) : (
+						`Set to ${valid ? wanted : "…"} day${wanted === 1 ? "" : "s"}`
+					)}
+				</Button>
+			</div>
+
+			{!valid && days.trim() !== "" && (
+				<p className="mt-2 text-xs text-[var(--pon-down)]">
+					A whole number of days between 1 and 30.
+				</p>
+			)}
+			{aboveMax && maxSeconds !== undefined && (
+				<p className="mt-2 text-xs text-[var(--pon-down)]">
+					That is longer than this vault's {Number(maxSeconds) / DAY}-day payout deadline, which the
+					contract will not accept.
+				</p>
+			)}
+			{isConnected && isAdmin === false && (
+				<p className="mt-2 text-xs leading-relaxed text-[var(--pon-fg-3)]">
+					{connected} does not hold this vault's admin role, so only the deploying admin can change
+					this. Pricing an exit needs the guardian role instead, which is separate.
+				</p>
+			)}
+			{error && (
+				<p className="mt-2 break-words text-xs text-[var(--pon-down)]">
+					{error.message.split("\n")[0]}
+				</p>
+			)}
+			{isSuccess && (
+				<p className="mt-2 flex items-center gap-1.5 text-xs text-[var(--pon-up)]">
+					<Check className="size-3.5" /> Updated. Any request older than the new wait can be priced
+					now.
+				</p>
+			)}
 		</div>
 	);
 }
