@@ -2,6 +2,7 @@ import { CreateVaultDialog } from "@app/components/CreateVaultDialog";
 import { GasPanel } from "@app/components/GasPanel";
 import { IndexerCard } from "@app/components/IndexerCard";
 import { PerpMarginPanel } from "@app/components/PerpMarginPanel";
+import { RedeemQueueDialog } from "@app/components/RedeemQueueDialog";
 import { UnwindPositionDialog } from "@app/components/UnwindPositionDialog";
 import { VaultMarketsDialog } from "@app/components/VaultMarketsDialog";
 import {
@@ -95,6 +96,7 @@ export default function AdminPage() {
 	 * from the agent's wallet while the operator watches.
 	 */
 	const [positionVault, setPositionVault] = useState<Vault | null>(null);
+	const [payingOut, setPayingOut] = useState<Vault | null>(null);
 
 	const isAdmin = session?.isAdmin ?? false;
 	const { data: vaultData } = useAdminVaults(isAdmin);
@@ -172,6 +174,17 @@ export default function AdminPage() {
 	const vaults = vaultData?.vaults ?? [];
 	const overdue = vaultData?.queue.overdue ?? [];
 	const ripe = vaultData?.queue.ripe ?? [];
+	const waiting = vaultData?.queue.waiting ?? [];
+
+	/**
+	 * Every request against one vault that still has shares pending.
+	 *
+	 * `ripe` and `waiting` split the queue on eligibility and together are all of
+	 * it; `overdue` is a subset of `ripe`, so including it would list the same
+	 * depositor twice.
+	 */
+	const pendingFor = (address: string) =>
+		[...ripe, ...waiting].filter((w) => w.vault.toLowerCase() === address.toLowerCase());
 
 	// A market is offered only when both legs actually work: the Base token can
 	// be round-tripped, and nothing else about the pair is blocking. The rest stay
@@ -381,6 +394,14 @@ export default function AdminPage() {
 												>
 													Rebalance now
 												</Button>
+												{/* Only where there is something to pay. The agent fulfils the
+												    queue on every tick, so this is for a vault whose agent is
+												    stopped — a wind-down — where nothing else will. */}
+												{pendingFor(vault.address).length > 0 && (
+													<Button variant="outline" size="sm" onClick={() => setPayingOut(vault)}>
+														Pay out {pendingFor(vault.address).length}
+													</Button>
+												)}
 												<Button variant="outline" size="sm" onClick={() => setPositionVault(vault)}>
 													Close positions
 												</Button>
@@ -540,6 +561,14 @@ export default function AdminPage() {
 
 			{positionVault && (
 				<UnwindPositionDialog vault={positionVault} onClose={() => setPositionVault(null)} />
+			)}
+
+			{payingOut && (
+				<RedeemQueueDialog
+					vault={payingOut}
+					queue={pendingFor(payingOut.address)}
+					onClose={() => setPayingOut(null)}
+				/>
 			)}
 		</div>
 	);
