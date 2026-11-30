@@ -1,6 +1,7 @@
 import { CreateVaultDialog } from "@app/components/CreateVaultDialog";
 import { GasPanel } from "@app/components/GasPanel";
 import { IndexerCard } from "@app/components/IndexerCard";
+import { PerpMarginPanel } from "@app/components/PerpMarginPanel";
 import { UnwindPositionDialog } from "@app/components/UnwindPositionDialog";
 import { VaultMarketsDialog } from "@app/components/VaultMarketsDialog";
 import {
@@ -386,6 +387,12 @@ export default function AdminPage() {
 											</div>
 										</div>
 									</div>
+
+									{/* Below the row, collapsed, and only for a stopped agent — a running
+									    one moves its own margin and this would race it. Offered on the
+									    vault row rather than the gas tab because the margin is depositor
+									    capital, not an operator's gas. */}
+									{!vault.agentEnabled && <PerpMarginPanel vault={vault.address} />}
 								</li>
 							))}
 						</ul>

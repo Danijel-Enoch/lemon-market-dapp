@@ -25,7 +25,11 @@ import {
 	recentOperatorActions,
 	startOperatorAction,
 } from "../services/operator-actions";
-import { pacificaAccountStatus, setUpPacificaAccount } from "../services/pacifica-account";
+import {
+	pacificaAccountStatus,
+	setUpPacificaAccount,
+	withdrawPacificaMargin,
+} from "../services/pacifica-account";
 import { getQueue, listVaults } from "../services/vaults";
 
 /**
@@ -330,6 +334,39 @@ export const adminRoutes = new Elysia({ prefix: "/admin" })
 			return { setup: await setUpPacificaAccount(params.address) };
 		},
 		{ params: t.Object({ address: addressSchema }) },
+	)
+
+	/**
+	 * Take free margin back out of the agent's Pacifica account.
+	 *
+	 * The venue counterpart to `gas/:address/withdraw`, and it exists for the
+	 * same reason: a stopped agent leaves capital at an account whose key is the
+	 * MPC network's, reachable from nowhere else.
+	 *
+	 * It has no destination field, because Pacifica has none — a withdrawal
+	 * settles to the account's own Solana address, which is the agent's wallet.
+	 * So this does not become a second way for depositor funds to leave the
+	 * protocol: from that wallet they still come home through the vault's
+	 * `agentReturn`, on the next deployment or under a close order.
+	 *
+	 * `assertCanCreateVaults`, like every other route here that moves money.
+	 */
+	.post(
+		"/vaults/:address/pacifica/withdraw",
+		async ({ admin, params, body }) => {
+			await assertCanCreateVaults(admin);
+			return {
+				withdrawal: await withdrawPacificaMargin({
+					vault: params.address,
+					// An absent amount is a sweep, and so is a form field nobody typed in.
+					amount: body.amount?.trim() || undefined,
+				}),
+			};
+		},
+		{
+			params: t.Object({ address: addressSchema }),
+			body: t.Object({ amount: t.Optional(t.String({ maxLength: 32 })) }),
+		},
 	)
 
 	/** Recent agent decisions, so "why did it sit idle" has an answer. */

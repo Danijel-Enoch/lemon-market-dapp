@@ -727,10 +727,28 @@ export interface PacificaAccountStatus {
 	tokenAccountExists: boolean;
 	usdcBalance: string;
 	equityUsd: string | null;
+	/** Pacifica's own free-collateral figure: the ceiling on a margin withdrawal. */
+	availableToWithdrawUsd: string | null;
+	withdrawalFeeUsd: string | null;
 	registered: boolean;
 	canSetUp: boolean;
 	blockedReason: string | null;
 	minimumDepositUsdc: number;
+}
+
+/**
+ * A margin withdrawal, as the console reports it back.
+ *
+ * `destination` is the agent's own Solana wallet and nothing else: Pacifica
+ * settles to the account's own address, so there is no destination to choose.
+ */
+export interface PacificaMarginWithdrawal {
+	vault: string;
+	account: string;
+	destination: string;
+	amount: string;
+	availableBefore: string;
+	summary: string;
 }
 
 export interface PacificaAccountSetup {
@@ -1014,6 +1032,18 @@ export const adminApi = {
 
 	setUpPacificaAccount: (address: string) =>
 		post<{ setup: PacificaAccountSetup }>(`/admin/vaults/${address}/pacifica`, {}),
+
+	/**
+	 * Pull free margin out of the agent's Pacifica account.
+	 *
+	 * `amount` is decimal USDC; omit it to take everything the venue will
+	 * release. It lands in the agent's Solana wallet — Pacifica offers no other
+	 * destination — and settles on Pacifica's schedule rather than immediately.
+	 */
+	withdrawPacificaMargin: (address: string, amount?: string) =>
+		post<{ withdrawal: PacificaMarginWithdrawal }>(`/admin/vaults/${address}/pacifica/withdraw`, {
+			amount,
+		}),
 };
 
 export const authApi = {

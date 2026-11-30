@@ -1,3 +1,4 @@
+import type { Signer } from "@lemon/pacifica";
 import {
 	associatedTokenAddress,
 	createUsdcAccountIfMissing,
@@ -43,6 +44,16 @@ export interface PacificaAccountStatus {
 	usdcBalance: string;
 	/** Set once Pacifica has seen a deposit; null until then. */
 	equityUsd: string | null;
+	/**
+	 * Margin the venue will let go of right now, in USDC.
+	 *
+	 * Pacifica's own figure, not one computed here: it is equity less what the
+	 * open positions are collateralising, so withdrawing up to it cannot raise
+	 * the leverage on a live hedge. Null until the account is registered.
+	 */
+	availableToWithdrawUsd: string | null;
+	/** Pacifica's flat fee for moving USDC out, in USDC. Null when unknown. */
+	withdrawalFeeUsd: string | null;
 	/** True when Pacifica already knows this account. */
 	registered: boolean;
 	/** Whether an operator could run the setup right now. */
@@ -70,9 +81,14 @@ export interface PacificaAccountSetup {
  * address is derived rather than on-chain, so the only way to know it belongs
  * to this vault is that its EVM sibling matches the address the vault names.
  */
-async function resolveSolanaAgent(
-	vaultAddress: string,
-): Promise<{ vault: string; solana: string }> {
+async function resolveSolanaAgent(vaultAddress: string): Promise<{
+	vault: string;
+	solana: string;
+	label: string;
+	agentEnabled: boolean;
+	/** Signs Pacifica's canonical JSON as the account itself, through the MPC network. */
+	signer: Signer;
+}> {
 	if (!clients.nearMpc) {
 		throw new AdminError(
 			"NEAR chain signatures are not configured on this deployment, so the agent's Solana address cannot be derived. Set NEAR_ACCOUNT_ID and NEAR_PRIVATE_KEY.",
@@ -97,7 +113,16 @@ async function resolveSolanaAgent(
 		);
 	}
 
-	return { vault: vault.address, solana: derived.solanaAddress };
+	return {
+		vault: vault.address,
+		solana: derived.solanaAddress,
+		label: vault.ticker ?? vault.address,
+		agentEnabled: vault.agentEnabled,
+		// Built here rather than at the call site because `clients.nearMpc` is only
+		// known to be present inside this function, and the path is only known to
+		// belong to this vault after the check above.
+		signer: clients.nearMpc.solanaMessageSigner(vault.agentPath),
+	};
 }
 
 /**
@@ -139,9 +164,15 @@ export async function pacificaAccountStatus(vaultAddress: string): Promise<Pacif
 	// Pacifica answers for an account it has never seen with an error rather
 	// than zeros, and "not registered yet" is the ordinary state of a new vault
 	// — not something to surface as a failure.
-	const [balance, account] = await Promise.all([
+	const [balance, account, bridgeAssets] = await Promise.all([
 		connection.getTokenAccountBalance(tokenAccount, "confirmed").catch(() => null),
 		clients.pacifica.accountInfo(agent.solana).catch(() => null),
+		// Flat, and charged on every withdrawal — so an operator pulling a few
+		// dollars of margin back needs to see it next to the amount, not discover
+		// it in what arrives.
+		clients.pacifica
+			.bridgeInfo()
+			.catch(() => null),
 	]);
 
 	const feePayerConfigured = Boolean(config.solanaFeePayerSecret?.trim());
@@ -159,6 +190,9 @@ export async function pacificaAccountStatus(vaultAddress: string): Promise<Pacif
 		tokenAccountExists: balance !== null,
 		usdcBalance: balance ? balance.value.amount : "0",
 		equityUsd: account?.account_equity ?? null,
+		availableToWithdrawUsd: account?.available_to_withdraw ?? null,
+		withdrawalFeeUsd:
+			bridgeAssets?.find((asset) => asset.symbol.toUpperCase() === "USDC")?.withdrawal_fee ?? null,
 		registered: account !== null,
 		canSetUp: feePayerConfigured && balance === null && funding?.sufficient === true,
 		blockedReason: !feePayerConfigured
@@ -261,5 +295,135 @@ export async function setUpPacificaAccount(vaultAddress: string): Promise<Pacifi
 		hash,
 		explorerUrl: `https://solscan.io/tx/${hash}`,
 		summary: `The agent's USDC account exists on Solana. Pacifica registers the account itself on the first deposit of at least ${MINIMUM_DEPOSIT_USDC} USDC, which the agent makes once the vault has capital to deploy.`,
+	};
+}
+
+/* -------------------------------------------------- Taking the margin back */
+
+export interface PacificaMarginWithdrawal {
+	vault: string;
+	/** The Pacifica account the margin left. */
+	account: string;
+	/** Where it lands: the agent's own Solana wallet, which is the only destination Pacifica offers. */
+	destination: string;
+	/** USDC requested, exactly as Pacifica was asked for it. */
+	amount: string;
+	/** What was withdrawable before the request, for the record. */
+	availableBefore: string;
+	summary: string;
+}
+
+/**
+ * The amount to ask Pacifica for, from the operator's input and the venue's own figure.
+ *
+ * Pure, and separated from the round trips around it because it is the only
+ * part of this that is arithmetic on a typed string. A blank field means
+ * "everything", and everything is Pacifica's number passed back unchanged
+ * rather than one reconstructed here — a float round trip through six decimals
+ * is how a sweep ends up asking for a cent more than exists and being refused.
+ */
+export function resolveWithdrawalAmount(available: string, requested?: string): string {
+	const free = Number(available);
+	if (!Number.isFinite(free) || free <= 0) {
+		throw new AdminError(
+			`Pacifica reports ${available} USDC free on this account, so there is no margin to withdraw. Margin backing an open position is not withdrawable — close the position first, or use the vault's close order.`,
+			409,
+		);
+	}
+
+	const typed = requested?.trim();
+	if (!typed) return trimToUsdcPrecision(available.trim());
+
+	if (!/^\d+(\.\d{1,6})?$/.test(typed)) {
+		throw new AdminError(`"${typed}" is not an amount of USDC.`, 400);
+	}
+	const amount = Number(typed);
+	if (amount <= 0) {
+		throw new AdminError(
+			"Withdraw an amount above zero, or leave the field blank to take it all.",
+			400,
+		);
+	}
+	if (amount > free) {
+		throw new AdminError(
+			`${typed} USDC is more than the ${available} USDC Pacifica will release. The rest is collateralising an open position.`,
+			409,
+		);
+	}
+	return typed;
+}
+
+/**
+ * Pacifica quotes balances with more precision than USDC has.
+ *
+ * Truncated rather than rounded: rounding a seventh decimal up asks for a
+ * ten-thousandth of a cent that does not exist, and the venue answers that with
+ * a refusal rather than a smaller withdrawal.
+ */
+function trimToUsdcPrecision(amount: string): string {
+	const [whole, fraction = ""] = amount.split(".");
+	return fraction.length > 6 ? `${whole}.${fraction.slice(0, 6)}` : amount;
+}
+
+/**
+ * Withdraw free margin from the agent's Pacifica account.
+ *
+ * The counterpart to the gas recovery route, and it exists for the same
+ * situation: an agent that is off — redeployed, wound down, or stuck — leaves
+ * depositor capital sitting at a venue account whose key is the MPC network's,
+ * so nothing but this deployment can move it.
+ *
+ * Three things bound what it can do, and all three are deliberate:
+ *
+ *  - **It cannot choose a destination.** Pacifica settles a withdrawal to the
+ *    account's own Solana address, which here is the agent's wallet. From there
+ *    the money reaches depositors the way it always does — the next deployment
+ *    picks it up, or a close order sweeps it through the vault's `agentReturn`.
+ *    This adds no second path for depositor funds out of the protocol.
+ *  - **It cannot exceed `available_to_withdraw`.** That is the venue's own free
+ *    collateral, so this cannot raise the leverage on a live hedge, let alone
+ *    liquidate one.
+ *  - **It will not run under a live agent.** A running agent deploys and
+ *    repatriates margin itself on every tick; pulling it out from underneath a
+ *    tick in flight races its own accounting for no reason, given that turning
+ *    the agent off is one click on the same page.
+ */
+export async function withdrawPacificaMargin(params: {
+	vault: string;
+	/** Decimal USDC. Omit to take everything the venue will release. */
+	amount?: string;
+}): Promise<PacificaMarginWithdrawal> {
+	const agent = await resolveSolanaAgent(params.vault);
+
+	if (agent.agentEnabled) {
+		throw new AdminError(
+			`The agent for ${agent.label} is still running, and it manages this margin itself on every tick — deploying it, and bringing it home when it unwinds. Stop the agent first if you mean to take it out by hand.`,
+			409,
+		);
+	}
+
+	const account = await clients.pacifica.accountInfo(agent.solana).catch(() => null);
+	if (!account) {
+		throw new AdminError(
+			`Pacifica has no account for ${agent.solana}. Nothing has ever been deposited from this agent, so there is no margin to take out.`,
+			409,
+		);
+	}
+
+	const available = account.available_to_withdraw;
+	const amount = resolveWithdrawalAmount(available, params.amount);
+
+	// Signed by the account key through the MPC network, never by an agent API
+	// key: Pacifica only honours `withdraw` from the account itself, which is
+	// also what keeps a leaked agent key unable to move money.
+	await clients.pacifica.requestWithdrawal(agent.signer, { account: agent.solana, amount });
+
+	return {
+		vault: agent.vault,
+		account: agent.solana,
+		destination: agent.solana,
+		amount,
+		availableBefore: available,
+		summary: `Asked Pacifica to release ${amount} USDC, less its flat withdrawal fee, to ${agent.solana}. Pacifica settles on its own schedule — minutes, not seconds — and the money arrives as an incoming USDC transfer to that wallet. It is still depositor capital: it reaches depositors through the vault, either on the agent's next deployment or by a close order sweeping it home.`,
 	};
 }
