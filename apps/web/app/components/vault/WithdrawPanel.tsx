@@ -10,6 +10,7 @@ import {
 } from "@lemon/client";
 import { lemonVaultAbi } from "@lemon/contracts";
 import { Button, cn } from "@lemon/ui";
+import { APP_CHAIN } from "@lemon/wallet";
 import { useQueryClient } from "@tanstack/react-query";
 import { Clock, Loader2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
@@ -61,10 +62,37 @@ export function WithdrawPanel({
 	 */
 	const handOperated = !vault.agentEnabled || vault.emergencyExit;
 
+	// The vault's chain, not the wallet's. `DepositPanel` has always done this;
+	// this panel did not, so a wallet pointed at another network read a zero
+	// share balance and the whole panel collapsed to "you have no shares".
+	const vaultChainId = vault.chainId ?? APP_CHAIN.id;
+
 	const { data: shareBalance } = useReadContract({
 		abi: lemonVaultAbi,
 		address: vault.address,
+		chainId: vaultChainId,
 		functionName: "balanceOf",
+		args: address ? [address] : undefined,
+		query: { enabled: Boolean(address), refetchInterval: 15_000 },
+	});
+
+	/**
+	 * The queue, from the contract rather than the indexer.
+	 *
+	 * This is the panel's own money and it must not depend on an indexer being
+	 * caught up. The failure was total rather than cosmetic: `requestRedeem`
+	 * escrows the shares, so `balanceOf` legitimately drops to zero, and if the
+	 * indexer row was missing or behind there was nothing left to render — a
+	 * depositor with a live request saw "You have no shares in this vault."
+	 *
+	 * The indexer row stays as the fallback for the moment before the read
+	 * resolves, so the panel does not flicker through the empty state.
+	 */
+	const { data: redeemState } = useReadContract({
+		abi: lemonVaultAbi,
+		address: vault.address,
+		chainId: vaultChainId,
+		functionName: "redeemStateOf",
 		args: address ? [address] : undefined,
 		query: { enabled: Boolean(address), refetchInterval: 15_000 },
 	});
@@ -81,14 +109,20 @@ export function WithdrawPanel({
 
 	const shares = useMemo(() => parseUnits(input, SHARE_DECIMALS), [input]);
 	const held = toBigInt(shareBalance);
-	const claimable = toBigInt(pending?.claimableShares);
-	const queued = toBigInt(pending?.pendingShares);
+
+	// [pendingShares, claimableShares, claimableAssets, requestedAt, eligibleAt, fulfillBy]
+	const queued = redeemState ? redeemState[0] : toBigInt(pending?.pendingShares);
+	const claimable = redeemState ? redeemState[1] : toBigInt(pending?.claimableShares);
+	const claimableAssets = redeemState ? redeemState[2] : toBigInt(pending?.claimableAssets);
+	const eligibleAt = redeemState ? Number(redeemState[4]) : (pending?.eligibleAt ?? 0);
+	const fulfillBy = redeemState ? Number(redeemState[5]) : (pending?.fulfillBy ?? 0);
 
 	function onRequest() {
 		if (!shares || !address) return;
 		writeContract({
 			abi: lemonVaultAbi,
 			address: vault.address,
+			chainId: vaultChainId,
 			functionName: "requestRedeem",
 			args: [shares, address, address],
 		});
@@ -99,6 +133,7 @@ export function WithdrawPanel({
 		writeContract({
 			abi: lemonVaultAbi,
 			address: vault.address,
+			chainId: vaultChainId,
 			functionName: "redeem",
 			args: [claimable, address, address],
 		});
@@ -125,7 +160,7 @@ export function WithdrawPanel({
 						<p className="mt-1 text-sm text-[var(--pon-fg-2)]">
 							Your share of the position has been closed and{" "}
 							<span className="font-medium text-[var(--pon-fg-0)] tabular-nums">
-								{formatUsd(pending?.claimableAssets)}
+								{formatUsd(claimableAssets)}
 							</span>{" "}
 							set aside for you. Claiming sends it to your wallet.
 						</p>
@@ -136,7 +171,7 @@ export function WithdrawPanel({
 								<Loader2 className="mr-2 size-4 animate-spin" /> Claiming…
 							</>
 						) : (
-							`Claim ${formatUsd(pending?.claimableAssets)}`
+							`Claim ${formatUsd(claimableAssets)}`
 						)}
 					</Button>
 				</div>
@@ -144,7 +179,9 @@ export function WithdrawPanel({
 
 			{queued > 0n && (
 				<QueuedNotice
-					pending={pending as PendingWithdrawal}
+					shares={queued}
+					eligibleAt={eligibleAt}
+					fulfillBy={fulfillBy}
 					vault={vault}
 					handOperated={handOperated}
 				/>
@@ -272,21 +309,26 @@ export function WithdrawPanel({
  * a normal four-day wait look either early or late.
  */
 function QueuedNotice({
-	pending,
+	shares,
+	eligibleAt,
+	fulfillBy,
 	vault,
 	handOperated,
 }: {
-	pending: PendingWithdrawal;
+	/** Pending shares, from the contract. */
+	shares: bigint;
+	eligibleAt: number;
+	fulfillBy: number;
 	vault: Vault;
 	/** No agent is coming, so the deadline is not something anyone is being held to. */
 	handOperated: boolean;
 }) {
 	const now = Date.now() / 1000;
-	const ripe = pending.eligibleAt <= now;
+	const ripe = eligibleAt <= now;
 	// Only meaningful while something is held to the deadline. On a hand-operated
 	// vault the red "the agent is late" framing points at a process that was
 	// deliberately switched off.
-	const overdue = pending.fulfillBy < now && !handOperated;
+	const overdue = fulfillBy < now && !handOperated;
 
 	return (
 		<div
@@ -302,7 +344,7 @@ function QueuedNotice({
 					className={cn("size-4", overdue ? "text-[var(--pon-down)]" : "text-[var(--pon-fg-2)]")}
 				/>
 				<p className="font-medium text-[var(--pon-fg-0)]">
-					{formatUnits(pending.pendingShares, SHARE_DECIMALS, 4)} {vault.symbol} queued
+					{formatUnits(shares, SHARE_DECIMALS, 4)} {vault.symbol} queued
 				</p>
 			</div>
 
@@ -315,25 +357,25 @@ function QueuedNotice({
 						</>
 					) : (
 						<>
-							Queued. It can be priced from {formatRelative(pending.eligibleAt)} — that minimum
-							delay is enforced by the contract and cannot be waived. This vault is being wound down
-							by hand, so an operator prices it after that rather than an agent.
+							Queued. It can be priced from {formatRelative(eligibleAt)} — that minimum delay is
+							enforced by the contract and cannot be waived. This vault is being wound down by hand,
+							so an operator prices it after that rather than an agent.
 						</>
 					)
 				) : overdue ? (
 					<>
-						This was due {formatRelative(pending.fulfillBy)} and has not been paid yet. The agent is
-						late; the funds are not at risk, but the delay is not normal.
+						This was due {formatRelative(fulfillBy)} and has not been paid yet. The agent is late;
+						the funds are not at risk, but the delay is not normal.
 					</>
 				) : ripe ? (
 					<>
 						The agent can now close your share of the position. It is held to doing so by{" "}
-						{formatRelative(pending.fulfillBy)}.
+						{formatRelative(fulfillBy)}.
 					</>
 				) : (
 					<>
-						The agent may act from {formatRelative(pending.eligibleAt)}, and is held to paying out
-						by {formatRelative(pending.fulfillBy)}.
+						The agent may act from {formatRelative(eligibleAt)}, and is held to paying out by{" "}
+						{formatRelative(fulfillBy)}.
 					</>
 				)}
 			</p>
