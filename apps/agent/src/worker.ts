@@ -272,6 +272,26 @@ export interface VenueAdapter {
 	bridgeHome(): Promise<ActivityInput[]>;
 
 	/**
+	 * Bridge the Solana wallet's idle USDC home, leaving venue margin alone.
+	 *
+	 * The narrower half of `bridgeHome`, and it exists for the case that one
+	 * cannot serve: USDC sitting on Solana that is *not* at the venue. It gets
+	 * there by a Pacifica withdrawal that settled after a step gave up waiting,
+	 * a crossing that landed below the venue's deposit minimum, or a deposit that
+	 * failed after the money arrived.
+	 *
+	 * `bridgeHome` would move it too, but only by first withdrawing whatever
+	 * Pacifica currently calls free — which against a position that is still open
+	 * is margin the operator may not have meant to touch. This takes the wallet's
+	 * balance and asks the venue for nothing.
+	 *
+	 * Slow for the same reason: a Relay fill takes minutes. Nothing is lost on a
+	 * timeout — the USDC is on Solana or recorded in flight, and running it again
+	 * sweeps it.
+	 */
+	bridgeIdle(): Promise<ActivityInput[]>;
+
+	/**
 	 * Send every USDC the agent holds on this chain back to the vault.
 	 *
 	 * The whole balance, not an amount: this is the end of an unwind, and USDC

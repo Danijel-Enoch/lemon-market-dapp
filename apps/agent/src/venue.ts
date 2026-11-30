@@ -1329,6 +1329,45 @@ export function createVenueAdapter(deps: VenueDeps): VenueAdapter {
 			return activity;
 		},
 
+		/**
+		 * The Solana wallet's own USDC, home in one crossing.
+		 *
+		 * Deliberately does not touch Pacifica. `repatriateMargin` is not reused
+		 * here for exactly that reason: every path through it begins by asking the
+		 * venue what is free and withdrawing it, and against a position that is
+		 * still open that is margin an operator bridging stranded USDC did not ask
+		 * to move.
+		 */
+		async bridgeIdle() {
+			const activity: ActivityInput[] = [];
+
+			const idle = await deps.solanaIdleUsdc();
+			if (idle === 0n) {
+				log("info", "bridgeIdle: the Solana wallet holds no USDC, so nothing crossed.");
+				return activity;
+			}
+
+			log("info", `bridgeIdle: bringing ${usd(idle)} home from the Solana wallet.`);
+			const bridged = await deps.bridge.toBase(idle);
+
+			activity.push({
+				kind: "BRIDGE_OUT",
+				chain: "SOLANA",
+				symbol: "USDC",
+				baseAmount: idle,
+				notionalAssets: idle,
+				pnlAssets: 0n,
+				// What the relayer kept. Recorded as a fee rather than lost value, the
+				// same way every other crossing records it.
+				feeAssets: idle > bridged.landed ? idle - bridged.landed : 0n,
+				txRef: bridged.txRef,
+				occurredAt: deps.now(),
+			});
+
+			log("info", `bridgeIdle: ${usd(bridged.landed)} arrived in the agent's wallet.`);
+			return activity;
+		},
+
 		async returnIdle() {
 			const activity: ActivityInput[] = [];
 

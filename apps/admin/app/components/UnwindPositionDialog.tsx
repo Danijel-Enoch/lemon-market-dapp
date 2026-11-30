@@ -271,6 +271,22 @@ export function UnwindPositionDialog({ vault, onClose }: { vault: Vault; onClose
 					))}
 				</ol>
 
+				{/* Not numbered, because it is not part of the sequence above: it is
+				    step 3 without the venue withdrawal, for USDC that is on Solana but
+				    not at the venue. An operator who wants both wants step 3. */}
+				<p className="mt-6 text-xs uppercase tracking-wide text-[var(--pon-fg-4)]">
+					When USDC is stranded on Solana
+				</p>
+				<div className="mt-2">
+					<StepCard
+						step={BRIDGE_IDLE}
+						disabled={agentRunning || running !== null || starting !== null}
+						running={running?.step === "BRIDGE_IDLE"}
+						starting={starting === "BRIDGE_IDLE"}
+						onRun={run}
+					/>
+				</div>
+
 				{/* The other direction, and last because it is the one that spends. An
 				    operator arrives at this dialog to take a position off; putting the
 				    control that puts one back on at the top would be an easy misclick
@@ -395,6 +411,24 @@ const REOPEN: Step = {
 	caution:
 		"One market per press, as one tick would do — press again for the next. If the policy would rather hold, nothing is placed and it says why.",
 	action: "Re-open",
+};
+
+/**
+ * Bridging stranded USDC, which is not part of a close at all.
+ *
+ * Offered on its own rather than as a fifth numbered step because it is an
+ * alternative to step 3, not a successor to step 4. "Bring the margin home"
+ * starts by withdrawing whatever Pacifica currently calls free — correct when
+ * the shorts are already closed, and more than an operator asked for when they
+ * are not. This moves only what is already sitting in the Solana wallet.
+ */
+const BRIDGE_IDLE: Step = {
+	step: "BRIDGE_IDLE",
+	title: "Bridge stranded USDC home",
+	body: "Bridges the USDC sitting in the agent's Solana wallet back to its wallet on this chain, in one crossing. It asks the venue for nothing, so margin backing an open position is left exactly where it is.",
+	caution:
+		"Slow — a Relay fill takes minutes. Nothing is lost if it times out; the USDC is still on Solana or recorded in flight, and running it again sweeps it.",
+	action: "Bridge stranded USDC",
 };
 
 /** The four steps of a close, in the order an unwind takes them. */
@@ -602,6 +636,7 @@ const STEP_LABEL: Record<OperatorStep, string> = {
 	CLOSE_SPOT: "Close spot",
 	CLOSE_PERP: "Close perps",
 	BRIDGE_HOME: "Bridge home",
+	BRIDGE_IDLE: "Bridge stranded USDC",
 	RETURN_TO_VAULT: "Return funds",
 };
 

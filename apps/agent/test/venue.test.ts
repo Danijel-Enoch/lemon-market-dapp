@@ -984,6 +984,39 @@ describe("the steps of a close, run by hand", () => {
 		expect(returnToVault).not.toHaveBeenCalled();
 	});
 
+	/**
+	 * The distinction the step exists for: it must not touch the venue.
+	 *
+	 * `bridgeHome` against an open position withdraws whatever Pacifica calls
+	 * free, which is margin. If this ever starts doing the same thing, an
+	 * operator bridging stranded USDC quietly delevers a live hedge.
+	 */
+	it("bridges the Solana wallet's idle USDC without asking the venue for margin", async () => {
+		const { adapter, toBase, requestWithdrawal, returnToVault } = harness({
+			availableToWithdraw: "500",
+			solanaIdleUsdc: 40n * USDC,
+		});
+
+		const activity = await adapter.bridgeIdle();
+
+		expect(activity.map((a) => a.kind)).toEqual(["BRIDGE_OUT"]);
+		// The 40 that was stranded, not the 540 bridgeHome would have moved.
+		expect(toBase).toHaveBeenCalledWith(40n * USDC);
+		expect(requestWithdrawal).not.toHaveBeenCalled();
+		expect(returnToVault).not.toHaveBeenCalled();
+	});
+
+	it("crosses nothing when the Solana wallet is empty, even with margin free", async () => {
+		const { adapter, toBase, requestWithdrawal } = harness({
+			availableToWithdraw: "500",
+			solanaIdleUsdc: 0n,
+		});
+
+		expect(await adapter.bridgeIdle()).toEqual([]);
+		expect(toBase).not.toHaveBeenCalled();
+		expect(requestWithdrawal).not.toHaveBeenCalled();
+	});
+
 	it("returns the agent's whole balance, not just what a step raised", async () => {
 		const { adapter, returnToVault, balances } = harness({ availableToWithdraw: "0" });
 		// Left over from a deployment that drew capital down and then failed, plus

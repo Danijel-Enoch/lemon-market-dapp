@@ -207,6 +207,7 @@ function harness(options: {
 		closeSpot: options.venue?.closeSpot ?? mock(async () => step(calls, "closeSpot")),
 		closePerp: options.venue?.closePerp ?? mock(async () => step(calls, "closePerp")),
 		bridgeHome: options.venue?.bridgeHome ?? mock(async () => step(calls, "bridgeHome")),
+		bridgeIdle: options.venue?.bridgeIdle ?? mock(async () => step(calls, "bridgeIdle")),
 		returnIdle: options.venue?.returnIdle ?? mock(async () => step(calls, "returnIdle")),
 	};
 

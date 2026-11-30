@@ -850,6 +850,8 @@ export type OperatorStep =
 	| "CLOSE_SPOT"
 	| "CLOSE_PERP"
 	| "BRIDGE_HOME"
+	/** Step 3 without the venue withdrawal: only what is already on Solana. */
+	| "BRIDGE_IDLE"
 	| "RETURN_TO_VAULT"
 	/** The other direction: deploy the vault's idle capital back into one market. */
 	| "REOPEN";

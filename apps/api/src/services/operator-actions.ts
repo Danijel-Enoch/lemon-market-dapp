@@ -91,6 +91,7 @@ export const OPERATOR_STEPS = [
 	"CLOSE_SPOT",
 	"CLOSE_PERP",
 	"BRIDGE_HOME",
+	"BRIDGE_IDLE",
 	"RETURN_TO_VAULT",
 	"REOPEN",
 ] as const;
@@ -133,6 +134,7 @@ const STEP_RUNNERS: Record<OperatorStep, (ctx: StepContext) => Promise<StepResul
 	CLOSE_SPOT: async ({ venue }) => ({ activity: await venue.closeSpot() }),
 	CLOSE_PERP: async ({ venue }) => ({ activity: await venue.closePerp() }),
 	BRIDGE_HOME: async ({ venue }) => ({ activity: await venue.bridgeHome() }),
+	BRIDGE_IDLE: async ({ venue }) => ({ activity: await venue.bridgeIdle() }),
 	RETURN_TO_VAULT: async ({ venue }) => ({ activity: await venue.returnIdle() }),
 	REOPEN: reopen,
 };
@@ -149,6 +151,8 @@ const NOTHING_HAPPENED: Record<OperatorStep, string> = {
 	CLOSE_SPOT: "No spot was held, so nothing was sold.",
 	CLOSE_PERP: "No short was open, so nothing was closed.",
 	BRIDGE_HOME: "The venue had no free margin and the Solana wallet was empty, so nothing crossed.",
+	BRIDGE_IDLE:
+		"The Solana wallet held no USDC, so nothing crossed. Margin at the venue is not swept by this step — use Bring the margin home for that.",
 	RETURN_TO_VAULT: "The agent held no USDC, so nothing was returned.",
 	REOPEN: "Nothing was deployed.",
 };
@@ -649,6 +653,14 @@ export function describeStep(step: OperatorStep, activity: ActivityInput[]): str
 		const sent = crossings.reduce((sum, row) => sum + row.baseAmount, 0n);
 		const fees = crossings.reduce((sum, row) => sum + row.feeAssets, 0n);
 		return `Brought ${usd(sent - fees)} home to the agent's wallet${fees > 0n ? `, after ${usd(fees)} in bridge fees` : ""}. It still has to be returned to the vault.`;
+	}
+
+	if (step === "BRIDGE_IDLE") {
+		const crossings = of("BRIDGE_OUT");
+		if (crossings.length === 0) return NOTHING_HAPPENED.BRIDGE_IDLE;
+		const sent = crossings.reduce((sum, row) => sum + row.baseAmount, 0n);
+		const fees = crossings.reduce((sum, row) => sum + row.feeAssets, 0n);
+		return `Brought ${usd(sent - fees)} of stranded USDC home from the Solana wallet${fees > 0n ? `, after ${usd(fees)} in bridge fees` : ""}. Margin at the venue was left where it is, and this still has to be returned to the vault.`;
 	}
 
 	if (step === "RETURN_TO_VAULT") {
