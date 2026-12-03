@@ -374,8 +374,19 @@ function QueueRow({
 			: shareValueUsd(pendingShares, pricePerShare);
 	const short = freeAssets !== undefined && wanted !== undefined && wanted > freeAssets;
 
+	const payable =
+		pendingShares === undefined || wanted === undefined || freeAssets === undefined
+			? pendingShares
+			: payableShares(pendingShares, wanted, freeAssets);
+
 	const disabled =
-		blocked || busy || notYetEligible || nothingPending || pendingShares === undefined;
+		blocked ||
+		busy ||
+		notYetEligible ||
+		nothingPending ||
+		payable === undefined ||
+		// Nothing in the vault at all: there is no fraction to pay.
+		payable === 0n;
 
 	return (
 		<li className="rounded-[var(--pon-r-md,12px)] border border-[var(--pon-line-2)] bg-[var(--pon-surface)] p-4">
@@ -401,10 +412,13 @@ function QueueRow({
 								: "Already priced. The depositor can claim it; nothing left to do here."}
 						</p>
 					)}
-					{short && (
+					{short && freeAssets !== undefined && wanted !== undefined && (
 						<p className="mt-1 text-xs text-[var(--pon-amber)]">
-							The vault holds less than this request wants, so it can only be paid in part. Bring
-							the rest home first.
+							The vault holds {formatUsd(freeAssets)} against this request's {formatUsd(wanted)} —{" "}
+							{formatUsd(wanted - freeAssets)} short.{" "}
+							{freeAssets === 0n
+								? "There is nothing to pay out of yet. Bring the capital home first, under Close positions → Return funds to vault."
+								: "Pricing it now pays that much and leaves the remainder queued, or bring the rest home first under Close positions → Return funds to vault."}
 						</p>
 					)}
 				</div>
@@ -413,7 +427,7 @@ function QueueRow({
 					size="sm"
 					variant="outline"
 					disabled={disabled}
-					onClick={() => pendingShares !== undefined && onFulfil(row.controller, pendingShares)}
+					onClick={() => payable !== undefined && onFulfil(row.controller, payable)}
 				>
 					{busy && acting === row.controller ? (
 						<>
@@ -421,6 +435,8 @@ function QueueRow({
 						</>
 					) : nothingPending ? (
 						"Priced"
+					) : short ? (
+						"Price what it covers"
 					) : (
 						"Price this exit"
 					)}
@@ -549,6 +565,29 @@ function Lookup({
 			</div>
 		</div>
 	);
+}
+
+/**
+ * Shares to actually ask for, scaled to what the vault can pay.
+ *
+ * The same arithmetic the agent's `settleQueue` uses, and here for the same
+ * reason: asking for the whole request when the vault is short reverts with
+ * `InsufficientFreeAssets` and pays nobody. A partial fulfilment prices and
+ * burns the fraction that is covered and leaves the remainder queued, so a
+ * depositor gets most of their money now and the rest when more comes home.
+ *
+ * Floor division, which is what makes it safe: the assets the contract then
+ * computes for these shares are at most `freeAssets`, never a wei over.
+ */
+export function payableShares(
+	pendingShares: bigint,
+	wantedAssets: bigint,
+	freeAssets: bigint,
+): bigint {
+	if (wantedAssets <= freeAssets) return pendingShares;
+	// A request worth nothing cannot be scaled against its value.
+	if (wantedAssets === 0n) return 0n;
+	return (pendingShares * freeAssets) / wantedAssets;
 }
 
 /** Seconds in a day. The contract stores the delay in seconds; operators think in days. */
