@@ -6,11 +6,13 @@ import {
 	type Vault,
 } from "@lemon/client";
 import { lemonVaultAbi } from "@lemon/contracts";
+import { usdcFor } from "@lemon/core";
 import { Button, cn } from "@lemon/ui";
 import { APP_CHAIN } from "@lemon/wallet";
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Check, Loader2 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { erc20Abi } from "viem";
 import {
 	useAccount,
 	useReadContract,
@@ -214,9 +216,11 @@ export function RedeemQueueDialog({
 									that says a stale price beats funds that cannot leave.
 								</p>
 								<p className="mt-1 text-[var(--pon-fg-3)]">
-									It also permanently blocks <code>agentWithdraw</code>, so no capital can go back
-									out to the agent. For a wind-down that is the point. Starting the agent again
-									would clear the staleness instead, if you would rather pay out at a fresh price.
+									It also blocks <code>agentWithdraw</code>, so no capital can go back out to the
+									agent while it is on — returning capital still works, so the vault becomes
+									one-way. For a wind-down that is the point. A guardian can switch it off again.
+									Starting the agent instead would clear the staleness on its own, if you would
+									rather pay out at a fresh price.
 								</p>
 							</div>
 						</div>
@@ -412,6 +416,17 @@ function QueueRow({
 								: "Already priced. The depositor can claim it; nothing left to do here."}
 						</p>
 					)}
+					{short &&
+						freeAssets !== undefined &&
+						wanted !== undefined &&
+						pendingShares !== undefined && (
+							<CoverShortfall
+								vault={vault}
+								chainId={chainId}
+								shortfall={wanted - freeAssets}
+								busy={busy}
+							/>
+						)}
 					{short && freeAssets !== undefined && wanted !== undefined && (
 						<p className="mt-1 text-xs text-[var(--pon-amber)]">
 							The vault holds {formatUsd(freeAssets)} against this request's {formatUsd(wanted)} —{" "}
@@ -766,6 +781,152 @@ function RedeemDelay({
 			{isSuccess && (
 				<p className="mt-2 flex items-center gap-1.5 text-xs text-[var(--pon-up)]">
 					<Check className="size-3.5" /> Updated. Any request older than the new wait can be priced
+					now.
+				</p>
+			)}
+		</div>
+	);
+}
+
+/**
+ * Closing a shortfall out of the operator's own pocket.
+ *
+ * The gap is `deployedAssets` scaled by this request's share of the supply:
+ * the vault counts capital the agent is holding as its own, and `fulfillRedeem`
+ * can only pay from USDC actually in the contract. When that capital is simply
+ * gone — spent on gas, venue fees and slippage during the unwind — there is no
+ * honest way to make the numbers meet by repricing.
+ *
+ * `reportNav` cannot do it. Writing `deployedAssets` down to zero is a 100%
+ * move and the per-report bound is `MAX_NAV_DEVIATION_BPS`, a hard 20% constant
+ * that `setLimits` cannot raise. Each report may cut a fifth, so the figure
+ * approaches zero geometrically and never arrives.
+ *
+ * `donate` cannot do it either, and that one is a trap worth naming: it raises
+ * idle assets *and* total assets, so it lifts what the request is worth by the
+ * same gesture it lifts what the vault can pay. Against a sole holder the gap
+ * does not move at all.
+ *
+ * `agentReturn` is the one call that closes it exactly. It moves value from
+ * deployed to idle rather than adding any: total assets and the share price are
+ * untouched, so the request keeps costing what it cost, while `freeAssets`
+ * rises by the amount sent. It is callable by anyone — the contract says so on
+ * purpose, so a rotated agent key cannot strand the money — which is why an
+ * operator can settle it from their own wallet.
+ *
+ * Without it the covered fraction is paid and the remainder stays queued
+ * against a vault that can never cover it.
+ */
+function CoverShortfall({
+	vault,
+	chainId,
+	shortfall,
+	busy: parentBusy,
+}: {
+	vault: `0x${string}`;
+	chainId: number;
+	/** USDC base units the request is short by. */
+	shortfall: bigint;
+	busy: boolean;
+}) {
+	const { address: connected, isConnected } = useAccount();
+	const usdc = usdcFor(chainId);
+
+	const { data: allowance, refetch: refetchAllowance } = useReadContract({
+		abi: erc20Abi,
+		address: usdc,
+		chainId,
+		functionName: "allowance",
+		args: connected ? [connected, vault] : undefined,
+		query: { enabled: Boolean(connected) },
+	});
+
+	const { data: balance } = useReadContract({
+		abi: erc20Abi,
+		address: usdc,
+		chainId,
+		functionName: "balanceOf",
+		args: connected ? [connected] : undefined,
+		query: { enabled: Boolean(connected) },
+	});
+
+	const { writeContract, data: hash, isPending, error, reset } = useWriteContract();
+	const { isLoading: isConfirming, isSuccess } = useWaitForTransactionReceipt({ hash });
+
+	useEffect(() => {
+		if (isSuccess) refetchAllowance();
+	}, [isSuccess, refetchAllowance]);
+
+	const busy = isPending || isConfirming || parentBusy;
+	// Approved for exactly the shortfall, not infinitely: this is a one-off
+	// settlement, and an open-ended allowance on an operator's own wallet is a
+	// standing risk for no convenience anyone needs twice.
+	const needsApproval = (allowance ?? 0n) < shortfall;
+	const tooPoor = balance !== undefined && balance < shortfall;
+
+	function approve() {
+		reset();
+		writeContract({
+			abi: erc20Abi,
+			address: usdc,
+			chainId,
+			functionName: "approve",
+			args: [vault, shortfall],
+		});
+	}
+
+	function cover() {
+		reset();
+		writeContract({
+			abi: lemonVaultAbi,
+			address: vault,
+			chainId,
+			functionName: "agentReturn",
+			args: [shortfall],
+		});
+	}
+
+	return (
+		<div className="mt-2 rounded-[var(--pon-r-sm,8px)] border border-[var(--pon-line-2)] p-3">
+			<p className="text-xs leading-relaxed text-[var(--pon-fg-3)]">
+				If that {formatUsd(shortfall)} was spent on fees and slippage rather than still sitting with
+				the agent, no reprice can recover it — the contract caps a valuation change at 20% a report,
+				so the shortfall cannot be written off. Paying it in from your own wallet closes the gap
+				exactly and lets the whole request be priced, leaving nothing stranded.
+			</p>
+
+			<Button
+				size="sm"
+				variant="outline"
+				className="mt-2 w-full"
+				disabled={busy || !isConnected || tooPoor}
+				onClick={needsApproval ? approve : cover}
+			>
+				{busy ? (
+					<>
+						<Loader2 className="mr-1.5 size-3.5 animate-spin" /> Confirming…
+					</>
+				) : needsApproval ? (
+					`Approve ${formatUsd(shortfall)} USDC`
+				) : (
+					`Pay in ${formatUsd(shortfall)} and close the gap`
+				)}
+			</Button>
+
+			{tooPoor && balance !== undefined && (
+				<p className="mt-2 text-xs text-[var(--pon-amber)]">
+					That wallet holds {formatUsd(balance)} USDC on this chain, which is less than the
+					shortfall.
+				</p>
+			)}
+			{error && (
+				<p className="mt-2 break-words text-xs text-[var(--pon-down)]">
+					{error.message.split("\n")[0]}
+				</p>
+			)}
+			{isSuccess && !needsApproval && (
+				<p className="mt-2 flex items-center gap-1.5 text-xs text-[var(--pon-up)]">
+					<Check className="size-3.5" /> Paid in. Re-read the row and the whole request should price
 					now.
 				</p>
 			)}

@@ -187,7 +187,7 @@ export default function VaultDetailPage() {
 							{vault.paused
 								? "An operator has paused this vault. Deposits are stopped; withdrawal requests and existing shares are unaffected."
 								: vault.emergencyExit
-									? "This vault is in emergency exit: it is being wound down by its operator rather than run by an agent. Deposits are closed. Withdrawal requests still work, and an operator prices them by hand."
+									? "This vault is in emergency exit: it is being wound down by its operator rather than run by an agent, and no capital can leave the vault for the agent. Withdrawal requests still work, and an operator prices them by hand."
 									: !vault.agentEnabled
 										? "This vault's agent is stopped, so no new valuation is coming and deposits are closed. Withdrawal requests still work — an operator prices them by hand rather than on a schedule."
 										: `The agent last reported a valuation ${vault.lastNavReportAt ? formatRelative(vault.lastNavReportAt) : "a while ago"}. Until it reports again the vault will not price a deposit or pay out a withdrawal.`}
